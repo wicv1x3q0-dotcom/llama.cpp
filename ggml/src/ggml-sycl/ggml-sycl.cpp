@@ -1114,6 +1114,18 @@ static void memcpy_host_forward(sycl::queue &q_dst, sycl::queue &q_src, void *pt
     free(host_buf);
 }
 
+static bool ggml_sycl_fast_copy() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SYCL_FAST_COPY");
+        const bool   v = e && atoi(e) != 0;
+        if (v) {
+            GGML_LOG_INFO("%s: GGML_SYCL_FAST_COPY: push for GPU->GPU copies\n", __func__);
+        }
+        return v;
+    }();
+    return on;
+}
+
 static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
                     const void *ptr_src, size_t size) {
 
@@ -1141,6 +1153,17 @@ static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
     }
 #endif
 
+    if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL && ggml_sycl_fast_copy() && device_src != device_dst &&
+        q_src.get_device().ext_oneapi_can_access_peer(q_dst.get_device(), sycl::ext::oneapi::peer_access::access_supported)) {
+        // push: the sender writes into the receiver's memory; a pull on the receiver's queue can be much slower
+        static bool enabled[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_DEVICES] = {};
+        if (!enabled[device_src][device_dst]) {
+            q_src.get_device().ext_oneapi_enable_peer_access(q_dst.get_device());
+            enabled[device_src][device_dst] = true;
+        }
+        SYCL_CHECK(CHECK_TRY_ERROR(q_src.memcpy(ptr_dst, ptr_src, size).wait()));
+        return;
+    }
     if (g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL) {
         if (q_dst.get_device().ext_oneapi_can_access_peer(q_src.get_device(),
                                                           sycl::ext::oneapi::peer_access::access_supported)) {
