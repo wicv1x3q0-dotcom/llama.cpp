@@ -167,6 +167,23 @@ static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
     });
 }
 
+// out of device memory or resources: the next call may fit, so oneDNN stays in use on the device
+static bool fa_onednn_out_of_memory(const std::exception & e) {
+    if (const auto * de = dynamic_cast<const dnnl::error *>(&e)) {
+        if (de->status == dnnl_out_of_memory) {
+            return true;
+        }
+    }
+    if (const auto * se = dynamic_cast<const sycl::exception *>(&e)) {
+        if (se->code() == sycl::errc::memory_allocation) {
+            return true;
+        }
+    }
+    const char * w = e.what();
+    return w != nullptr && (strstr(w, "OUT_OF_DEVICE_MEMORY") != nullptr || strstr(w, "OUT_OF_HOST_MEMORY") != nullptr ||
+                            strstr(w, "OUT_OF_RESOURCES") != nullptr);
+}
+
 // Build + compile the contiguous-input GQA SDPA graph (MatMul->Divide->[Add]->SoftMax->MatMul), f32 out.
 // The Add node is only present with a mask.
 // Mirrors the hardware-verified scratch/onednn_sdpa_probe.cpp build_gqa (partitions=1, sdp_primitive_kernel_t).
@@ -248,7 +265,26 @@ catch (const std::exception & e) {
     // compile() can reject a stride set the partitioner never inspects; memoise the failure so the
     // fallback costs one build rather than one per call.
     GGML_LOG_WARN("%s: oneDNN SDPA partition build failed (%s); falling back to TILE kernel\n", __func__, e.what());
-    return {};
+    sdpa_partition E;
+    E.oom = fa_onednn_out_of_memory(e);
+    return E;
+}
+
+// consecutive out-of-memory failures per device; 3 of them in a row stop oneDNN
+// there, as any other failure does, while a successful call resets the count
+static std::atomic<int>  g_fa_onednn_oom_run[GGML_SYCL_MAX_DEVICES]    = {};
+static std::atomic<bool> g_fa_onednn_oom_warned[GGML_SYCL_MAX_DEVICES] = {};
+
+static void fa_onednn_note_oom(int device, int64_t rows, int64_t n_kv) {
+    const int retries = 3;
+    if (!g_fa_onednn_oom_warned[device].exchange(true)) {
+        GGML_LOG_WARN("%s: device %d: oneDNN SDPA out of memory (%lld rows, %lld keys); this call runs the TILE kernel\n",
+                      __func__, device, (long long) rows, (long long) n_kv);
+    }
+    if (g_fa_onednn_oom_run[device].fetch_add(1) + 1 >= retries && !g_ggml_sycl_fa_onednn_failed[device].exchange(true)) {
+        GGML_LOG_WARN("%s: device %d: oneDNN SDPA out of memory %d times in a row; TILE kernel from now on\n",
+                      __func__, device, retries);
+    }
 }
 
 void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {
@@ -398,6 +434,10 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     auto it = ctx.sdpa_partitions.find(keyb);
     if (it == ctx.sdpa_partitions.end()) {
         it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, has_mask, k_str, v_str)).first;
+        // a build that ran out of memory counts as a failed call; the key keeps it from being built again
+        if (it->second.oom) {
+            fa_onednn_note_oom(ctx.device, q, seq);
+        }
     }
     sdpa_partition & E = it->second;
     if (!E.ok) {
@@ -431,10 +471,14 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     if (ggml_sycl_info().device_count > 1) {
         stream->wait_and_throw();
     }
+    g_fa_onednn_oom_run[ctx.device].store(0, std::memory_order_relaxed);
 }
 catch (const std::exception & e) {
-    // any oneDNN/SYCL failure is non-fatal: warn once, stop picking oneDNN on this device, run TILE instead
-    if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
+    // any oneDNN/SYCL failure is non-fatal: warn once, stop picking oneDNN on this device, run TILE instead;
+    // out of memory only this call runs TILE, up to 3 calls in a row
+    if (fa_onednn_out_of_memory(e)) {
+        fa_onednn_note_oom(ctx.device, dst->src[0]->ne[1], dst->src[1]->ne[1]);
+    } else if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
         GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to TILE kernel\n", __func__, e.what());
     }
     ggml_sycl_flash_attn_ext_tile(ctx, dst);
