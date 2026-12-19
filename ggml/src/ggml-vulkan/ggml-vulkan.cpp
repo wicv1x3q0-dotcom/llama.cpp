@@ -1556,6 +1556,11 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         path = FA_SCALAR;
     }
 
+    // AMD, head size >= 512 (MLA): the scalar path is faster than coopmat1 on RDNA3.5
+    if (path == FA_COOPMAT1 && device->vendor_id == VK_VENDOR_ID_AMD && (hsk >= 512 || hsv >= 512)) {
+        path = FA_SCALAR;
+    }
+
     switch (path) {
     case FA_SCALAR:
         return get_fa_tuning_params_scalar(device, hsk, hsv, n_rows, n_kv, k_type, v_type, f32acc, kv_rows);
