@@ -140,6 +140,9 @@ private:
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
 
+    // sequences whose cells a restore rewrote, to regroup without re-pooling
+    std::array<uint8_t, LLAMA_MAX_SEQ> kpool_relayout = {};
+
     // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
     bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
 

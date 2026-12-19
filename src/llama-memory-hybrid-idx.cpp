@@ -285,7 +285,24 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
-                mem_idx_stale_set(seq_id, 0);
+                // a whole-sequence restore brings the pooled keys back with the rows, so only the layout is rebuilt;
+                // an incomplete last pool is pooled when a ubatch completes it
+                if (seq_id >= 0 && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+                    kpool_relayout[seq_id] = 1;
+                    // every cell of the sequence came from the restore: a stale mark left by its earlier clear is moot
+                    size_t n_restored = 0;
+                    // per stream, as a restore into one of several streams leaves the others empty
+                    for (const auto & si : sinfos_attn) {
+                        for (const auto & v : si.idxs) {
+                            n_restored += v.size();
+                        }
+                    }
+                    if (n_restored == mem_idx->get_cells(seq_id).seq_pos_get(seq_id).size()) {
+                        mem_idx_stale[seq_id] = POS_CLEAN;
+                    }
+                } else {
+                    mem_idx_stale_set(seq_id, 0);
+                }
             }
         }
 
@@ -439,7 +456,11 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             keep = sq.cells.size() == sp.size();
         }
 
-        // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
+        // a new sequence, an edit at or before pos_min, cells that do not match or a restore: group the whole sequence again
+        if (kpool_relayout[s]) {
+            kpool_relayout[s] = 0;
+            keep = false;
+        }
         if (!keep) {
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
