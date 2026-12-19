@@ -919,9 +919,10 @@ bool llama_context::sched_shareable() const {
         return false;
     }
 
+    // opt-in with LLAMA_SHARE_COMPUTE_BUFFERS=1: sharing synchronizes both contexts on every decode
     {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
+        static const bool share = getenv("LLAMA_SHARE_COMPUTE_BUFFERS") != nullptr && atoi(getenv("LLAMA_SHARE_COMPUTE_BUFFERS")) != 0;
+        if (!share) {
             return false;
         }
     }
