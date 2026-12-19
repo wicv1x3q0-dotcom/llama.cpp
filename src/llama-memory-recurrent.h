@@ -58,6 +58,10 @@ public:
 
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
+    // true if placing the ubatches in order moves the cell of a sequence written by an earlier ubatch of the same batch,
+    // which drops its rollback snapshots
+    bool split_drops_snapshots(const std::vector<llama_ubatch> & ubatches);
+
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
@@ -156,6 +160,10 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+
+    // split_drops_snapshots: sequences written by the earlier ubatches, and whether a placement moved one of them
+    std::vector<bool> * rs_written = nullptr;
+    bool                rs_written_moved = false;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

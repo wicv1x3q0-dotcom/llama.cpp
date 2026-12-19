@@ -554,6 +554,46 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
+bool llama_memory_recurrent::split_drops_snapshots(const std::vector<llama_ubatch> & ubatches) {
+    // with replay the snapshots move with their cell
+    if (n_rs_seq == 0 || rs_replay || ubatches.size() < 2) {
+        return false;
+    }
+
+    // place the ubatches as prepare() does, on a copy of the cell metadata
+    auto org_cells = cells;
+    auto org_used = used;
+    auto org_head = head;
+
+    std::vector<bool> written(size, false);
+    rs_written       = &written;
+    rs_written_moved = false;
+
+    for (const auto & ub : ubatches) {
+        if (rs_written_moved || !find_slot(ub)) {
+            break;
+        }
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                const llama_seq_id id = ub.seq_id[i][j];
+                if (id >= 0 && (uint32_t) id < size) {
+                    written[id] = true;
+                }
+            }
+        }
+    }
+
+    const bool moved = rs_written_moved;
+    rs_written       = nullptr;
+    rs_written_moved = false;
+
+    cells = std::move(org_cells);
+    used = org_used;
+    head = org_head;
+
+    return moved;
+}
+
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
@@ -685,6 +725,19 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (dst_id != src_id) {
             auto & dst_cell = cells[dst_id];
             auto & src_cell = cells[src_id];
+
+            // split_drops_snapshots: the cell moved out holds snapshots of a sequence an earlier ubatch has written
+            if (rs_written && dst_cell.rs_max > 0) {
+                for (const llama_seq_id id : dst_cell.seq_id) {
+                    bool in_ubatch = false;
+                    for (uint32_t s2 = 0; s2 < n_seqs; ++s2) {
+                        in_ubatch = in_ubatch || ubatch.seq_id[s2*n_seq_tokens][0] == id;
+                    }
+                    if (!in_ubatch && id >= 0 && (uint32_t) id < size && (*rs_written)[id]) {
+                        rs_written_moved = true;
+                    }
+                }
+            }
 
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);

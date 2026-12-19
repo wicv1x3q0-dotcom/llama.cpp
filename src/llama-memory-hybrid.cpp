@@ -104,6 +104,20 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
             break;
         }
 
+        // a placement that moves the cell of a sequence written earlier in this batch drops its rollback snapshots:
+        // split one sequence per ubatch instead, which never moves another sequence's cell
+        if (!embd_all && mem_recr->split_drops_snapshots(ubatches)) {
+            balloc.split_reset();
+            ubatches.clear();
+            while (true) {
+                llama_ubatch ubatch = balloc.split_seq(n_ubatch);
+                if (ubatch.n_tokens == 0) {
+                    break;
+                }
+                ubatches.push_back(std::move(ubatch)); // NOLINT
+            }
+        }
+
         // prepare the recurrent batches first
         if (!mem_recr->prepare(ubatches)) {
             // TODO: will the recurrent cache be in an undefined context at this point?
