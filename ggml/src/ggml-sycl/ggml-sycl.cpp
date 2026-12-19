@@ -5413,8 +5413,116 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 }
 
+// F32 weights x 1-8 F32 columns: one work-group per output row, all columns at once
+template <int WG, int MC = 8>
+static void launch_mul_mat_f32_gemv(const float * x, const float * y, float * dst, int ncols_x, int nrows,
+                                    int ny, dpct::queue_ptr stream) {
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) nrows * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int     row = it.get_group(0);
+            const int     tid = it.get_local_id(0);
+            const float * xr  = x + (size_t) row * ncols_x;
+            float         acc[MC];
+#pragma unroll
+            for (int c = 0; c < MC; ++c) {
+                acc[c] = 0.0f;
+            }
+            for (int k = tid; k < ncols_x; k += WG) {
+                const float xv = xr[k];
+#pragma unroll
+                for (int c = 0; c < MC; ++c) {
+                    if (c < ny) {
+                        acc[c] += xv * y[(size_t) c * ncols_x + k];
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < MC; ++c) {
+                if (c < ny) {
+                    const float s = sycl::reduce_over_group(it.get_group(), acc[c], sycl::plus<float>());
+                    if (tid == 0) {
+                        dst[(size_t) c * nrows + row] = s;
+                    }
+                }
+            }
+        });
+}
+
+// F32 weights x 2-8 F32 columns, few rows: one work-group per (row, column), for the tiny matrices of a verify batch.
+// GGML_SYCL_F32_GEMV_RC=1: 1-15 rows, =2: also 16-127.
+template <int WG>
+static void launch_mul_mat_f32_gemv_rc(const float * x, const float * y, float * dst, int ncols_x, int nrows,
+                                       int ny, dpct::queue_ptr stream) {
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) nrows * ny * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int     g   = it.get_group(0);
+            const int     row = g % nrows;
+            const int     col = g / nrows;
+            const int     tid = it.get_local_id(0);
+            const float * xr  = x + (size_t) row * ncols_x;
+            const float * yc  = y + (size_t) col * ncols_x;
+            float         acc = 0.0f;
+            for (int k = tid; k < ncols_x; k += WG) {
+                acc += xr[k] * yc[k];
+            }
+            const float s = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+            if (tid == 0) {
+                dst[(size_t) col * nrows + row] = s;
+            }
+        });
+}
+
+static bool ggml_sycl_mul_mat_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                       const ggml_tensor * src1, ggml_tensor * dst) {
+    static const int rc_mode = [] {
+        const char * e = getenv("GGML_SYCL_F32_GEMV_RC");
+        return e ? atoi(e) : 0;
+    }();
+    static const bool small_rows = [] {   // 1-15 rows with one 1024-wide work-group per row
+        const char * e = getenv("GGML_SYCL_F32_GEMV_SMALL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    static const int64_t max_cols = [] {   // GGML_SYCL_F32_GEMV_MAXCOLS: up to 16 columns
+        const char * e = getenv("GGML_SYCL_F32_GEMV_MAXCOLS");
+        return (int64_t) (e ? std::max(1, std::min(16, atoi(e))) : 8);
+    }();
+    const int64_t ny = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        dst->type != GGML_TYPE_F32 || ny > max_cols || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+        (src0->ne[1] < 16 && !(small_rows && ny == 1) && !(rc_mode >= 1 && ny >= 2)) || src0->ne[1] >= 128 ||  // only 16-127 rows beat the stock path
+        ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0) ||
+        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || src0->ne[1] > INT_MAX || src0->ne[0] > INT_MAX) {
+        return false;
+    }
+    const float * x = (const float *) src0->data;
+    const float * y = (const float *) src1->data;
+    float *       d = (float *) dst->data;
+    if (ny >= 2 && ((rc_mode >= 1 && src0->ne[1] < 16) || (rc_mode >= 2 && src0->ne[1] < 128))) {
+        launch_mul_mat_f32_gemv_rc<256>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (ny > 8 && src0->ne[1] < 16) {
+        launch_mul_mat_f32_gemv<1024, 16>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (ny > 8 && src0->ne[1] < 128) {
+        launch_mul_mat_f32_gemv<256, 16>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (ny > 8) {
+        launch_mul_mat_f32_gemv<128, 16>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (src0->ne[1] < 16) {
+        launch_mul_mat_f32_gemv<1024>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else if (src0->ne[1] < 128) {
+        launch_mul_mat_f32_gemv<256>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    } else {
+        launch_mul_mat_f32_gemv<128>(x, y, d, (int) src0->ne[0], (int) src0->ne[1], (int) ny, ctx.stream());
+    }
+    return true;
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+
+    if (ggml_sycl_mul_mat_f32_gemv(ctx, src0, src1, dst)) {
+        return;
+    }
 
     // Handle HADAMARAD hint given from further up the pipeline and pass it to the correct
     // kernel.
