@@ -5480,6 +5480,30 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && use;
     }
 
+    // a speculative verify batch of up to 256 columns on a large quantized matrix (the output projection) would need
+    // an f16 copy of the whole matrix from the pool; run it through MMVQ in slices of MMVQ_MAX_BATCH_SIZE columns
+    const int64_t ncols = src1->ne[1];
+    if (!split && dst->op == GGML_OP_MUL_MAT && !use_dequantize_mul_mat_vec && !use_mul_mat_vec_q &&
+        ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ncols > MMVQ_MAX_BATCH_SIZE && ncols <= 256 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && src0->ne[0] % 256 == 0 &&
+        src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) >= ((int64_t) 256 << 20)) {
+        for (int64_t c = 0; c < ncols; c += MMVQ_MAX_BATCH_SIZE) {
+            const int64_t n  = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ncols - c);
+            ggml_tensor   s1 = *src1;
+            ggml_tensor   d  = *dst;
+            s1.ne[1] = n;
+            s1.nb[2] = s1.nb[3] = s1.nb[1] * n;
+            s1.data  = (char *) src1->data + c * src1->nb[1];
+            d.ne[1]  = n;
+            d.nb[2]  = d.nb[3] = d.nb[1] * n;
+            d.data   = (char *) dst->data + c * dst->nb[1];
+            d.src[1] = &s1;
+            ggml_sycl_mul_mat(ctx, src0, &s1, &d);
+        }
+        return;
+    }
+
     if (!split && src0->type == GGML_TYPE_F16 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && src1->ne[1] == 1) {
         // TODO: Refactor and cleanup of mul mat dispatching.
         if (src0->ne[3] == 1 && src1->ne[3] == 1) {
