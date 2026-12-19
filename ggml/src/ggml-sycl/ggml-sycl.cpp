@@ -5480,12 +5480,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && use;
     }
 
-    // a speculative verify batch of up to 256 columns on a large quantized matrix (the output projection) would need
-    // an f16 copy of the whole matrix from the pool; run it through MMVQ in slices of MMVQ_MAX_BATCH_SIZE columns
+    // a batch of any width on a large quantized matrix (the output projection) would need an f16 or f32 copy of
+    // the whole matrix from the pool; run it through MMVQ in slices of MMVQ_MAX_BATCH_SIZE columns instead
     const int64_t ncols = src1->ne[1];
     if (!split && dst->op == GGML_OP_MUL_MAT && !use_dequantize_mul_mat_vec && !use_mul_mat_vec_q &&
         ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        ncols > MMVQ_MAX_BATCH_SIZE && ncols <= 256 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ncols > MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_contiguous(src1) && ggml_is_contiguous(dst) && src0->ne[0] % 256 == 0 &&
         src0->ne[0] * src0->ne[1] * (int64_t) sizeof(sycl::half) >= ((int64_t) 256 << 20)) {
         for (int64_t c = 0; c < ncols; c += MMVQ_MAX_BATCH_SIZE) {
