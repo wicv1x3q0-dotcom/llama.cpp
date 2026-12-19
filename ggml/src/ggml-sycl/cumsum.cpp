@@ -90,7 +90,8 @@ static void cumsum_f32_kernel(
 
         sycl::group_barrier(item.get_group());
 
-        if (tid == 0) {
+        // no carry update after the last pass: on Arc A770 that final local-memory write was seen to offset the row of a later work-group
+        if (tid == 0 && i + num_unroll * block_size < ne00) {
             s_carry[0] += s_carry[1];
         }
     }
