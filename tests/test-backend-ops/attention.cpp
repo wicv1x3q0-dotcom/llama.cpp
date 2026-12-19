@@ -524,6 +524,27 @@ struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
     }
 };
 
+// the first half of the keys is masked out for every query row
+struct test_flash_attn_ext_halfmask : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+    std::string vars() override { return test_flash_attn_ext::vars() + ",halfmask=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t));
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    for (int64_t k = 0; k < t->ne[0]; ++k) {
+                        const float bias = 0.125f*((k + 3*r) % 17 - 8);
+                        data[r*t->ne[0] + k] = ggml_fp32_to_fp16(k < t->ne[0]/2 ? -INFINITY : bias);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            }
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -1680,6 +1701,62 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // grouped-query decode with 1-4 query rows, q8_0 and q4_0 caches
+    for (int nb : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 5000, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 5000, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 5000, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    }
+    // half of the keys masked out for every row, with 128 and 300 query rows
+    for (int nb : {128, 300}) {
+        for (int nh : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_halfmask(256, 256, nh, {6, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
+    // prompt batches, including a key count and a query count that are not multiples of the tile sizes
+    for (int kv : {2048, 5000}) {
+        for (int nb : {256, 300}) {
+            for (int nh : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {6, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    // permuted K/V with one and two streams
+    for (int nb : { 1, 5, 10, 16 }) {
+        for (int kv : { 1024, 4096 }) {
+            for (int nr3 : { 1, 2 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, nr3}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+            }
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (int kv : { 1024, 1025, 2048 }) {
+            for (bool view : { false, true }) {
+                for (int nr3 : { 1, 2 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, nr3}, kv, 64, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, view));
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, nr3}, kv, 64, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 1, 2, 3}, view));
+                }
+            }
+        }
+    }
+    // many query heads on a single KV head (512 head size), dense and with n_kv_max
+    for (int64_t nr2 : {64, 40}) {
+        for (int64_t nb : {1, 3}) {
+            for (int64_t nkv : {0, 2048}) {
+                for (bool v_view : {false, true}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {nr2, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32,
+                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, v_view, nkv));
+                }
+            }
+        }
+    }
+    // the same with more rows and a larger cache
+    for (int64_t nb : {16, 129}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 20000, nb, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true, 2051));
+    }
 
     // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
@@ -2101,9 +2178,24 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // long pools with a few query rows
+    for (int64_t nb : {1, 2, 3}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 97000, nb, 1, 1, GGML_TYPE_F16));
+    }
+
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+    // small batches with ragged kv tails
+    for (int kv : { 65, 1000, 4097 }) {
+        for (int bs : { 2, 3, 4, 5 }) {
+            for (int nh : { 32, 64 }) {
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, 1, 1, type_K));
+                }
+            }
         }
     }
 

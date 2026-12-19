@@ -3979,6 +3979,131 @@ struct test_l2_norm_batch : public test_case {
     }
 };
 
+// gather r rows per block with GET_ROWS from a possibly quantized tensor and average them
+struct test_get_rows_pool : public test_case {
+    const ggml_type type;
+    const int d, n_kv, r, n_blocks, n_stream;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, d, n_kv, r, n_blocks, n_stream);
+    }
+
+    test_get_rows_pool(ggml_type type = GGML_TYPE_Q8_0, int d = 128, int n_kv = 1000, int r = 4, int n_blocks = 250, int n_stream = 1)
+        : type(type), d(d), n_kv(n_kv), r(r), n_blocks(n_blocks), n_stream(n_stream) {}
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type, d, n_kv, n_stream);
+        ggml_set_name(k, "k");
+        ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r * n_blocks, n_stream);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * members = ggml_get_rows(ctx, k, rows);
+        members = ggml_reshape_4d(ctx, members, d, r, n_blocks, n_stream);
+        ggml_tensor * pooled = nullptr;
+        for (int i = 0; i < r; ++i) {
+            ggml_tensor * slice = ggml_cont(ctx, ggml_view_3d(ctx, members, d, n_blocks, n_stream,
+                                                              members->nb[2], members->nb[3], i * members->nb[1]));
+            pooled = pooled ? ggml_add(ctx, pooled, slice) : slice;
+        }
+        ggml_tensor * out = ggml_scale(ctx, pooled, 1.0f / (float) r);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % n_kv;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_LIGHTNING_INDEXER with one segment of keys per stream, compared with one flat call over all segments
+// out = seg + 1e6*(seg - flat rows), any difference between the two shows as a large error
+struct test_lightning_indexer_seg : public test_case {
+    const int64_t nh;    // indexer heads
+    const int64_t n_row; // pooled keys per segment
+    const int64_t nb;    // tokens per segment
+    const int64_t ns;    // segments
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR5(nh, n_row, nb, ns, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_SEG";
+    }
+
+    // only the output is compared
+    bool run_whole_graph() override { return true; }
+
+    test_lightning_indexer_seg(int64_t nh = 4, int64_t n_row = 1088, int64_t nb = 8, int64_t ns = 3, ggml_type type_K = GGML_TYPE_F16)
+        : nh(nh), n_row(n_row), nb(nb), ns(ns), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 128;
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb*ns);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_K, hsk, 1, n_row*ns);
+        ggml_set_name(k, "k");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb*ns);
+        ggml_set_name(w, "w");
+        ggml_tensor * m_seg = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_row, nb*ns);
+        ggml_set_name(m_seg, "m_seg");
+        ggml_tensor * m_flat = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_row*ns, nb*ns);
+        ggml_set_name(m_flat, "m_flat");
+
+        ggml_tensor * seg = ggml_lightning_indexer(ctx,
+                ggml_reshape_4d(ctx, q, hsk, nh, nb, ns),
+                ggml_reshape_4d(ctx, k, hsk, 1, n_row, ns),
+                ggml_reshape_4d(ctx, w, nh, nb, 1, ns),
+                ggml_reshape_4d(ctx, m_seg, n_row, nb, 1, ns));
+        seg = ggml_reshape_2d(ctx, seg, n_row, nb*ns);
+        ggml_set_name(seg, "seg");
+
+        ggml_tensor * flat = ggml_lightning_indexer(ctx, q, k, w, m_flat); // [n_row*ns, nb*ns]
+        ggml_set_name(flat, "flat");
+
+        ggml_tensor * own = nullptr;
+        for (int64_t g = 0; g < ns; ++g) {
+            ggml_tensor * v = ggml_view_2d(ctx, flat, n_row, nb, flat->nb[1], g*nb*flat->nb[1] + g*n_row*flat->nb[0]);
+            v = ggml_cont(ctx, v);
+            own = own ? ggml_concat(ctx, own, v, 1) : v;
+        }
+
+        ggml_tensor * out = ggml_add(ctx, seg, ggml_scale(ctx, ggml_sub(ctx, seg, own), 1e6f));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m_seg") == 0 || strcmp(t->name, "m_flat") == 0) {
+                // every pool visible, so the one list's own rows are finite and the difference is defined
+                std::vector<ggml_fp16_t> z(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, z.data(), 0, z.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -4731,6 +4856,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                     test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                     test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({288, 1, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({288, 3, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({512, 4, 1, 1}, 10, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({256, 1, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     // rows at and just past the limit where one block still covers all rows
                     test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
@@ -4815,6 +4945,21 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_get_rows_pool(t, 128, 1000, 4, 250, 1));
+        test_cases.emplace_back(new test_get_rows_pool(t, 128, 1003, 4, 251, 2));
+        test_cases.emplace_back(new test_get_rows_pool(t, 64,  500,  2, 250, 1));
+        test_cases.emplace_back(new test_get_rows_pool(t, 128, 97000, 4, 24250, 1));
+    }
+
+    // per-stream segments against one flat list
+    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_lightning_indexer_seg(4, 1088, 8, 3, type_K));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_seg(4, 35008, 8, 3, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_seg(4, 4096, 256, 2, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_seg(4, 576, 1, 3, GGML_TYPE_F16));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

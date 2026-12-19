@@ -4071,6 +4071,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));
     }
 
+    // narrow rows
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 25000, 97000, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 251, 1003, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 3, 100, 500, 2, 3, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 32, 100, 500, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 1, 100, 500, 1, 1, true));
+
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
     // many short rows: one work-group per row pushes the launch range above INT_MAX work-items;
     // keep rows minimal (2 cols for float, one block for quants) so dst stays small
@@ -4730,6 +4737,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    // many columns, k = 512
+    for (int64_t ncols : {16384, 47000, 65536, 106000}) {
+        for (int64_t nrows : {1, 64}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512));
+        }
+    }
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
