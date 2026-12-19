@@ -625,6 +625,35 @@ namespace dpct
         out = prop;
     }
 
+    // GGML_SYCL_CONTEXT_PER_DEVICE=1: one SYCL context per GPU, so the runtime's kernel cache entries of one GPU are
+    // not evicted by another (intel/llvm #23083). Copies between GPUs then go through host memory.
+    inline bool per_device_context_enabled() {
+        static const bool on = [] {
+            const char * e = std::getenv("GGML_SYCL_CONTEXT_PER_DEVICE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return on;
+    }
+    // the one context of this device, shared by all its queues
+    inline sycl::context per_device_gpu_context(const sycl::device & dev) {
+        static std::mutex m;
+        static std::vector<std::pair<sycl::device, sycl::context>> ctxs;
+        std::lock_guard<std::mutex> lock(m);
+        for (auto & dc : ctxs) {
+            if (dc.first == dev) {
+                return dc.second;
+            }
+        }
+        ctxs.emplace_back(dev, sycl::context(dev));
+        return ctxs.back().second;
+    }
+    inline sycl::queue make_queue(const sycl::device & dev, const sycl::async_handler & eh, const sycl::property_list & props) {
+        if (dev.is_gpu() && per_device_context_enabled()) {
+            return sycl::queue(per_device_gpu_context(dev), dev, eh, props);
+        }
+        return sycl::queue(dev, eh, props);
+    }
+
     /// dpct device extension
     class device_ext : public sycl::device {
       typedef std::mutex mutex_type;
@@ -806,7 +835,7 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        _queues.push_back(sycl::queue(
+        _queues.push_back(make_queue(
             *this, eh,
             sycl::property_list(
 #ifdef DPCT_PROFILING_ENABLED
@@ -825,7 +854,7 @@ namespace dpct
         if (enable_exception_handler) {
           eh = exception_handler;
         }
-        _queues.push_back(sycl::queue(
+        _queues.push_back(make_queue(
             device, eh,
                         sycl::property_list(
 #ifdef DPCT_PROFILING_ENABLED
