@@ -14318,7 +14318,19 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // the tournament's scratch grows with columns x rows and is not reserved at load: above 128 MiB use radix-select
+    static constexpr size_t topk_scratch_max = (size_t) 128 << 20;
+    // Radix is faster for prompt batches and slower for decode rows, so batches of 32 rows or more take it too.
+    static constexpr uint32_t topk_radix_rows = 32;
+    bool topk_over_cap = ctx->device->pipeline_topk_radix_f32 != nullptr && nrows >= topk_radix_rows;
+    if (!topk_over_cap && ctx->device->pipeline_topk_radix_f32 != nullptr) {
+        // first-pass output of the largest preferred tournament workgroup (upper bound of the scratch it asks for)
+        const uint32_t wg = 1u << std::min<uint32_t>(num_topk_pipelines - 1,
+                                std::max<uint32_t>(num_topk_pipelines - 3, (uint32_t) log2f(float(k)) + 2));
+        const uint64_t first_out = (uint64_t) (ncols / wg) * k + std::min<uint64_t>(k, ncols % wg);
+        topk_over_cap = first_out * nrows * 2 * sizeof(int) * 2 > topk_scratch_max;
+    }
+    if (topk_over_cap || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
