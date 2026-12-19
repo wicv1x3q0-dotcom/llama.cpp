@@ -662,6 +662,35 @@ struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID after a one-token MUL_MAT_ID on the same experts: a backend may change the expert layout on the
+// one-token op (SYCL reorder), so the batch op below runs on that layout
+struct test_mul_mat_id_after_one : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",after_one=1"; }
+    // one run of the whole graph, only out compared
+    bool run_whole_graph() override { return true; }
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids1 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1);
+        ggml_set_name(ids1, "ids1");
+        ggml_tensor * b1 = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, 1);
+        ggml_set_name(b1, "b1");
+        ggml_tensor * out1 = ggml_mul_mat_id(ctx, as, b1, ggml_view_2d(ctx, ids1, n_used, 1, ids1->nb[1], 0));
+        ggml_set_name(out1, "out1");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        ggml_set_name(b, "b");
+        // b + 0 * sum(out1): orders the one-token op first
+        b = ggml_add(ctx, b, ggml_scale(ctx, ggml_sum(ctx, out1), 0.0f));
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -1906,6 +1935,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 0, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 256, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 128, n, 768, 0, false, false));
+        }
+    }
+    // Qwen4 35B-A3B experts (256 experts, top-8): batches above the one-token path, plain and after a one-token op
+    for (int n : {17, 32, 64, 128, 512}) {
+        for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+            test_cases.emplace_back(new test_mul_mat_id_after_one(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+            test_cases.emplace_back(new test_mul_mat_id_after_one(t, GGML_TYPE_F32, 256, 8, true, 512, n, 2048));
         }
     }
 

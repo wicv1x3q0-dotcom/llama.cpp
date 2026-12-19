@@ -4730,6 +4730,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    // GLM-5.3 Flash k-pool DSA at depth: top 512 of n_kv/4 pools, one row per ubatch token
+    for (int64_t ncols : {16384, 47000, 65536, 90000, 106000}) {
+        for (int64_t nrows : {1, 64, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, nrows, 1, 1}, 512));
+        }
+    }
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
@@ -5017,6 +5023,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // GLM-5.3 indexer top-k at depth
+    for (int64_t nc : {24640, 47000, 97000, 196672}) {
+        for (int64_t nr : {1, 3, 512, 1024}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {nc, nr, 1, 1}, 512));
+        }
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

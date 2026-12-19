@@ -2101,6 +2101,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // GLM-5.3 Flash at depth: 32 heads over ~47K / ~90K pools, a 1024-token ubatch
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 47000, 1024, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128, 32, 90000, 1024, 1, 1, GGML_TYPE_F16));
+    // GLM-5.3 decode at depth: 1-3 tokens over ~97K pools
+    for (int64_t nb : {1, 2, 3}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 97000, nb, 1, 1, GGML_TYPE_F16));
+    }
+
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
