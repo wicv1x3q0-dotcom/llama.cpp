@@ -2036,4 +2036,10 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    // dense Q6_K projections by batch width (decode, small and large verify batches, prompts)
+    for (int64_t nb : {1, 2, 3, 4, 6, 8, 9, 12, 16, 17, 24, 25, 32, 33, 48, 64, 65, 129, 256, 512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, nb, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4096, nb, 8192, {1, 1}, {1, 1}));
+    }
 }
