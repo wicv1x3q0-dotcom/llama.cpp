@@ -45,11 +45,73 @@ static inline uint32_t top_k_radix_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+// GGML_SYCL_TOPK_DETERMINISTIC=1: emit [col0, col1) in column order (ties to the lowest columns). Each sub-group
+// counts a contiguous strip, takes its offsets from the strips before it (2 slm words each), then emits it.
+static void top_k_radix_emit_ordered(const float * src, int32_t * dst_idx, const int col0, const int col1,
+                                     const uint32_t prefix, const uint32_t mask, const uint32_t need,
+                                     const uint32_t base_eq, const uint32_t base_gt, const uint32_t run_eq,
+                                     uint32_t * slm, const sycl::nd_item<1> & item_ct1) {
+    const auto    sg    = item_ct1.get_sub_group();
+    const int     lane  = sg.get_local_id()[0];
+    const int     width = sg.get_local_range()[0];
+    const int     nsg   = sg.get_group_range()[0];
+    const int     isg   = sg.get_group_id()[0];
+    const int64_t n     = col1 - col0;
+    const int64_t strip = ((n + nsg - 1) / nsg + width - 1) / width * width;
+    const int     s0    = col0 + (int) std::min<int64_t>(n, isg * strip);
+    const int     s1    = col0 + (int) std::min<int64_t>(n, (isg + 1) * strip);
+
+    uint32_t gt = 0, eq = 0;
+    for (int col = s0 + lane; col < s1; col += width) {
+        const uint32_t kp = top_k_radix_key(src[col]) & mask;
+        gt += kp > prefix ? 1u : 0u;
+        eq += kp == prefix ? 1u : 0u;
+    }
+    gt = sycl::reduce_over_group(sg, gt, sycl::plus<uint32_t>());
+    eq = sycl::reduce_over_group(sg, eq, sycl::plus<uint32_t>());
+    if (lane == 0) {
+        slm[2 * isg + 0] = gt;
+        slm[2 * isg + 1] = eq;
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+
+    uint32_t pgt = 0, peq = 0;
+    for (int j = lane; j < isg; j += width) {
+        pgt += slm[2 * j + 0];
+        peq += slm[2 * j + 1];
+    }
+    uint32_t o_gt = base_gt + sycl::reduce_over_group(sg, pgt, sycl::plus<uint32_t>());
+    uint32_t o_eq = run_eq + sycl::reduce_over_group(sg, peq, sycl::plus<uint32_t>());
+
+    for (int c0 = s0; c0 < s1; c0 += width) {
+        const int col = c0 + lane;
+        uint32_t  v   = 0;  // gt in the low half, eq in the high half (a chunk is one sub-group wide)
+        if (col < s1) {
+            const uint32_t kp = top_k_radix_key(src[col]) & mask;
+            v = kp > prefix ? 1u : (kp == prefix ? 1u << 16 : 0u);
+        }
+        const uint32_t incl = sycl::inclusive_scan_over_group(sg, v, sycl::plus<uint32_t>());
+        const uint32_t ex   = incl - v;
+        const uint32_t tot  = sycl::group_broadcast(sg, incl, width - 1);
+        if (v & 0xFFFFu) {
+            dst_idx[o_gt + (ex & 0xFFFFu)] = col;
+        } else if (v) {
+            const uint32_t pos = o_eq + (ex >> 16);
+            if (pos < need) {
+                dst_idx[base_eq + pos] = col;
+            }
+        }
+        o_gt += tot & 0xFFFFu;
+        o_eq += tot >> 16;
+    }
+}
+
 static void top_k_radix_select_f32(
     const float *   src,
     int32_t *       dst_idx,
     const int       ncols,
     const int       k,
+    const bool      ordered,
     uint32_t *      slm,
     const sycl::nd_item<1> & item_ct1
 ) {
@@ -133,6 +195,11 @@ static void top_k_radix_select_f32(
     // columns fill the tail. Both counters live in SLM since the whole row is this group.
     const uint32_t base_eq = (uint32_t) k - need;
 
+    if (ordered) {
+        top_k_radix_emit_ordered(src, dst_idx, 0, ncols, prefix, mask, need, base_eq, 0, 0, hist, item_ct1);
+        return;
+    }
+
     for (int col = tid; col < ncols; col += block_size) {
         const uint32_t kp = top_k_radix_key(src[col]) & mask;
         if (kp > prefix) {
@@ -154,6 +221,7 @@ static void top_k_radix_f32_sycl(
     const int64_t ncols,
     const int64_t nrows,
     const int k,
+    const bool ordered,
     dpct::queue_ptr main_stream
 ) {
     GGML_ASSERT(ncols <= INT32_MAX);
@@ -177,7 +245,7 @@ static void top_k_radix_f32_sycl(
 
                 top_k_radix_select_f32(
                     src + (int64_t) row * ncols, dst_indices + (int64_t) row * k,
-                    (int) ncols, k,
+                    (int) ncols, k, ordered,
                     slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                     item_ct1);
             });
@@ -364,6 +432,7 @@ static void top_k_radix_split_emit_f32(
     const int       k,
     const int       part,
     const int       nparts,
+    const uint32_t * part_cnt,
     uint32_t *      slm,
     const sycl::nd_item<1> & item_ct1
 ) {
@@ -400,6 +469,19 @@ static void top_k_radix_split_emit_f32(
     const int chunk = (ncols + nparts - 1) / nparts;
     const int col0  = part * chunk;
     const int col1  = std::min(ncols, col0 + chunk);
+
+    if (part_cnt) {
+        // the bases are the counts of the parts before this one, not ranges reserved in arrival order
+        uint32_t gt = 0, eq = 0;
+        for (int p = tid; p < part; p += block_size) {
+            gt += part_cnt[2 * p + 0];
+            eq += part_cnt[2 * p + 1];
+        }
+        gt = sycl::reduce_over_group(item_ct1.get_group(), gt, sycl::plus<uint32_t>());
+        eq = sycl::reduce_over_group(item_ct1.get_group(), eq, sycl::plus<uint32_t>());
+        top_k_radix_emit_ordered(src, dst_idx, col0, col1, prefix, mask, need, base_eq, gt, eq, slm + 8, item_ct1);
+        return;
+    }
 
     // Counting first and reserving one range per group keeps the row's two counters out of
     // the inner loop: a per-element global atomic on a single address serialises the whole
@@ -448,6 +530,7 @@ static void top_k_radix_split_f32_sycl(
     const int64_t nrows,
     const int k,
     const int nparts,
+    const bool ordered,
     dpct::queue_ptr main_stream
 ) {
     GGML_ASSERT(ncols <= INT32_MAX);
@@ -492,8 +575,45 @@ static void top_k_radix_split_f32_sycl(
         });
     }
 
+    // ordered: each part's beating and pivot-equal counts first, so the emit takes its bases from them
+    ggml_sycl_pool_alloc<uint32_t> cnt_alloc(ctx.pool());
+    uint32_t * cnt = ordered ? cnt_alloc.alloc((size_t) nrows * nparts * 2) : nullptr;
+    if (ordered) {
+        main_stream->parallel_for(
+            sycl::nd_range<1>(grid_dims * block_dims, block_dims),
+            [=](sycl::nd_item<1> item_ct1) {
+                const int g    = item_ct1.get_group(0);
+                const int row  = g / nparts;
+                const int part = g % nparts;
+                const int tid  = item_ct1.get_local_id(0);
+
+                const float *    s      = src + (int64_t) row * ncols;
+                const uint32_t * st     = state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS;
+                const uint32_t   prefix = st[SYCL_TOP_K_RADIX_ROW_PREFIX];
+                const uint32_t   mask   = st[SYCL_TOP_K_RADIX_ROW_MASK];
+
+                const int chunk = (int) ((ncols + nparts - 1) / nparts);
+                const int col0  = part * chunk;
+                const int col1  = std::min((int) ncols, col0 + chunk);
+
+                uint32_t gt = 0, eq = 0;
+                for (int col = col0 + tid; col < col1; col += block_size) {
+                    const uint32_t kp = top_k_radix_key(s[col]) & mask;
+                    gt += kp > prefix ? 1u : 0u;
+                    eq += kp == prefix ? 1u : 0u;
+                }
+                gt = sycl::reduce_over_group(item_ct1.get_group(), gt, sycl::plus<uint32_t>());
+                eq = sycl::reduce_over_group(item_ct1.get_group(), eq, sycl::plus<uint32_t>());
+                if (tid == 0) {
+                    cnt[(size_t) g * 2 + 0] = gt;
+                    cnt[(size_t) g * 2 + 1] = eq;
+                }
+            });
+    }
+
     main_stream->submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(8), cgh);
+        // 8 words for the counters, then 2 per sub-group (width >= 8) for the ordered emit
+        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(8 + (ordered ? block_size / 4 : 0)), cgh);
 
         cgh.parallel_for(
             sycl::nd_range<1>(grid_dims * block_dims, block_dims),
@@ -506,7 +626,7 @@ static void top_k_radix_split_f32_sycl(
                     src + (int64_t) row * ncols,
                     dst_indices + (int64_t) row * k,
                     state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
-                    (int) ncols, k, part, nparts,
+                    (int) ncols, k, part, nparts, cnt ? cnt + (size_t) row * nparts * 2 : nullptr,
                     slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                     item_ct1);
             });
@@ -522,10 +642,12 @@ void ggml_sycl_top_k_radix(
     const int       k,
     dpct::queue_ptr main_stream
 ) {
+    // GGML_SYCL_TOPK_DETERMINISTIC=1: the same indices in the same order on every run (ties to the lowest columns)
+    static const bool ordered = ggml_sycl_get_env("GGML_SYCL_TOPK_DETERMINISTIC", 0) != 0;
     const int nparts = top_k_radix_split_groups(ctx.device, ncols, nrows);
     if (nparts > 1) {
-        top_k_radix_split_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, main_stream);
+        top_k_radix_split_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, ordered, main_stream);
     } else {
-        top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, main_stream);
+        top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, ordered, main_stream);
     }
 }
