@@ -5132,6 +5132,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
         }
     }
+    for (uint32_t j = 0; j < 4; ++j) {
+        ggml_vk_create_pipeline2(device, device->pipeline_topk_moe_exact[j], "topk_moe_f32_n"+std::to_string(topk_moe_exact_sizes[j]), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, topk_moe_exact_sizes[j], 0u}, 1, true, true, device->subgroup_size);
+    }
 
     // Drop compile_mutex so other threads can walk while we compile.
     compile_lock.unlock();
@@ -11633,6 +11636,13 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
             GGML_ASSERT(idx < num_topk_moe_pipelines);
             // use n_experts from push constant if it's not equal to the power of two spec constant
             bool use_push = dst->ne[0] != (1u << idx);
+            if (use_push) {
+                for (uint32_t j = 0; j < 4; ++j) {
+                    if ((uint32_t) dst->ne[0] == topk_moe_exact_sizes[j]) {
+                        return ctx->device->pipeline_topk_moe_exact[j];
+                    }
+                }
+            }
             return ctx->device->pipeline_topk_moe[idx][use_push];
         }
 
