@@ -1067,7 +1067,8 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths.
     if (!bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
-        const int s33 = mask->nb[3] / sizeof(sycl::half2);
+        // a mask with one slice is shared by every sequence
+        const int s33 = mask->ne[3] == 1 ? 0 : mask->nb[3] / sizeof(sycl::half2);
 
         const dpct::dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
