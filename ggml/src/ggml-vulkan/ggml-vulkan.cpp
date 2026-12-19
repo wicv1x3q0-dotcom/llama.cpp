@@ -17834,7 +17834,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        // a large lightning indexer node can take hundreds of ms and its FLOPs are not counted above: submit after it,
+        // so that one submission stays below the driver's job timeout (2 s by default on amdgpu)
+        const bool big_lid = cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER &&
+                             ggml_nelements(cgraph->nodes[i]) >= (int64_t) (4 << 20);
+        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) || big_lid ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
