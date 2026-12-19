@@ -1392,6 +1392,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, 8u);
     }
 
+    // Intel, head size >= 512 (MLA): the default tuning spills registers; use one row per workgroup, no row split and
+    // 16-key blocks
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && (hsk >= 512 || hsv >= 512)) {
+        result.block_rows = 1;
+        result.row_split = 1;
+        result.block_cols = 16;
+    }
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
