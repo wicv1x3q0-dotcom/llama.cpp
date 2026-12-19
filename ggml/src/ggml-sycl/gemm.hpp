@@ -62,9 +62,16 @@ public:
         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        if (g_ggml_sycl_dnn_deterministic) {
+            primitive_attr.set_deterministic(true);   // GGML_SYCL_DNN_DETERMINISTIC
+        }
 
 #ifdef GGML_SYCL_F16
         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+#else
+        if (at == dt::f16 && bt == dt::f16) {
+            primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);   // f16 operands (GGML_SYCL_GEMM_F16)
+        }
 #endif
 
         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
