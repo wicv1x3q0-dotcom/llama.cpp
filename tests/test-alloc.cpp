@@ -1434,6 +1434,52 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// a plain gallocr whose buffer cannot be allocated keeps failing cleanly, not reusing stale assignments
+static void test_reallocation_alloc_fails() {
+    dummy_backend backend = dummy_backend_init(64, /*align*/ 4);
+    backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
+    ggml_gallocr_ptr galloc;
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x[3];
+        x[0] = make_input_with_size(ctx, 8);
+        x[1] = make_input_with_size(ctx, 8);
+        x[2] = ggml_add(ctx, x[0], x[1]);
+        assign_names(ctx);
+
+        galloc = allocate_graph(graph, x[2], &backend.buffer_type);
+        check_all_allocated(graph);
+    }
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x[3];
+        x[0] = make_input_with_size(ctx, 16);
+        x[1] = make_input_with_size(ctx, 16);
+        x[2] = ggml_add(ctx, x[0], x[1]);
+        assign_names(ctx);
+        ggml_set_output(x[2]);
+        ggml_build_forward_expand(graph, x[2]);
+
+        test_alloc_limit = 0;
+        GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
+        GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
+        test_alloc_limit = SIZE_MAX;
+    }
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x[3];
+        x[0] = make_input_with_size(ctx, 8);
+        x[1] = make_input_with_size(ctx, 8);
+        x[2] = ggml_add(ctx, x[0], x[1]);
+        assign_names(ctx);
+        ggml_set_output(x[2]);
+        ggml_build_forward_expand(graph, x[2]);
+
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+    }
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1455,6 +1501,7 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_reallocation_alloc_fails", test_reallocation_alloc_fails);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
