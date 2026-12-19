@@ -3863,6 +3863,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
                 for (const auto & shader : shaders) {
+                    // Intel: Q6_K is created below
+                    if (shader.type == GGML_TYPE_Q6_K && device->vendor_id == VK_VENDOR_ID_INTEL) {
+                        continue;
+                    }
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
@@ -3872,6 +3876,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                             shader.name, shader.shader_size, shader.shader_data, "main", mul_mat_vec_num_bindings,
                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},
                                             1, true, use_subgroups, subgroup_size_int);
+                }
+                // Intel: one 64-weight unit per lane (mul_mat_vecq_q6k_wide.comp)
+                if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+                    const uint32_t wwg = w == DMMV_WG_SIZE_SUBGROUP ? 64u : 128u;
+                    const uint32_t wrm = 1u;
+                    const uint32_t wsg = 16u;
+                    // subgroupAdd + shared memory across subgroups works for any workgroup size
+                    const bool wsub = use_subgroups;
+                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6kw_q8_1_f32",
+                        wsub ? mul_mat_vec_q6kw_q8_1_f32_subgroup_len : mul_mat_vec_q6kw_q8_1_f32_len,
+                        wsub ? mul_mat_vec_q6kw_q8_1_f32_subgroup_data : mul_mat_vec_q6kw_q8_1_f32_data,
+                        "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {wrm, 1, 1}, {wwg, wrm, i+1}, 1, true, wsub, wsg);
                 }
             }
         }
@@ -7001,6 +7017,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+            // wide Q6_K: the large slot (128 lanes) for rows over 4096
+            if (a_type == GGML_TYPE_Q6_K) {
+                dmmv_wg = k > 4096 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+            }
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
     }
