@@ -3396,7 +3396,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
     // the main device has a larger memory buffer to hold the results from all GPUs
     // ldc == nrows of the matrix that cuBLAS writes into
         int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
-        bool use_fp16 = g_ggml_sycl_fp16;
+        bool use_fp16 = g_ggml_sycl_fp16 || g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F16;
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     // Fast path for bf16 src0
