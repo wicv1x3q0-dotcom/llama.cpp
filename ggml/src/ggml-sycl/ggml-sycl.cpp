@@ -2247,22 +2247,38 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
                 ggml_sycl_memtrace_report("before pool_vmm commit");
             }
 
-            // allocate more physical memory
-            std::optional<sycl::ext::oneapi::experimental::physical_mem> phys;
-            SYCL_CHECK(CHECK_TRY_ERROR(phys.emplace(dev, ctx, reserve_size)));
-
-            // reserve virtual address space (if not already reserved)
-            if (pool_addr == 0) {
-                SYCL_CHECK(CHECK_TRY_ERROR(
-                    pool_addr = sycl::ext::oneapi::experimental::reserve_virtual_mem(
-                        SYCL_POOL_VMM_MAX_SIZE, ctx)));
+            // a refused map can leave the device unusable, so do not ask for more than is free;
+            // if the query fails, the commit below decides
+            size_t free_mem = 0;
+            size_t total_mem = 0;
+            bool   known     = false;
+            try {
+                known = sycl_get_mem_info(device, &free_mem, &total_mem);
+            } catch (const sycl::exception &) {
+                known = false;
+            }
+            if (known && reserve_size > free_mem) {
+                GGML_LOG_ERROR("%s: SYCL%d: cannot grow the pool by %zu MiB (pool %zu MiB, %zu MiB free)\n", __func__,
+                               device, reserve_size >> 20, pool_size >> 20, free_mem >> 20);
+                return nullptr;
             }
 
-            // map at the end of the pool
+            // allocate more physical memory, reserve the address space once and map at the end of the pool;
+            // if the device refuses, the pool stays as it was and the caller gets null
+            std::optional<sycl::ext::oneapi::experimental::physical_mem> phys;
             void * map_ptr = nullptr;
-            SYCL_CHECK(CHECK_TRY_ERROR(
+            try {
+                phys.emplace(dev, ctx, reserve_size);
+                if (pool_addr == 0) {
+                    pool_addr = sycl::ext::oneapi::experimental::reserve_virtual_mem(SYCL_POOL_VMM_MAX_SIZE, ctx);
+                }
                 map_ptr = phys->map(pool_addr + pool_size, reserve_size,
-                                    sycl::ext::oneapi::experimental::address_access_mode::read_write)));
+                                    sycl::ext::oneapi::experimental::address_access_mode::read_write);
+            } catch (const sycl::exception & e) {
+                GGML_LOG_ERROR("%s: SYCL%d: cannot grow the pool by %zu MiB (pool %zu MiB): %s\n", __func__, device,
+                               reserve_size >> 20, pool_size >> 20, e.what());
+                return nullptr;
+            }
 
             // stash these so we could unmap this exact range in dtor
             mappings.push_back({
@@ -7490,7 +7506,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 }
 #endif
 
-static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) try {
     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
 
     // set the device on every call: a graph replay does not go through
@@ -7596,6 +7612,9 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
     }
     return GGML_STATUS_SUCCESS;
+} catch (const ggml_sycl_oom & e) {
+    GGML_LOG_ERROR("%s: %s, graph not computed\n", __func__, e.what());
+    return GGML_STATUS_ALLOC_FAILED;
 }
 
 static void ggml_backend_sycl_event_record(ggml_backend_t backend, ggml_backend_event_t event)

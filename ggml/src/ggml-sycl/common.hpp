@@ -18,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -179,12 +180,19 @@ extern int g_ggml_sycl_memtrace;
 extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_graph_eviction_timeout;
 
+// a pool allocation that was refused; the graph fails instead of the process
+struct ggml_sycl_oom : std::runtime_error {
+    explicit ggml_sycl_oom(size_t size) :
+        std::runtime_error("SYCL: pool allocation of " + std::to_string(size >> 20) + " MiB refused") {}
+};
 
 #define CHECK_TRY_ERROR(expr)                                            \
   [&]() {                                                                \
     try {                                                                \
       expr;                                                              \
       return dpct::success;                                              \
+    } catch (ggml_sycl_oom const&) {                                     \
+      throw;                                                             \
     } catch (std::exception const& e) {                                  \
       std::cerr << e.what() << "\nException caught at file:" << __FILE__ \
                 << ", line:" << __LINE__ << ", func:" << __func__        \
@@ -435,6 +443,9 @@ struct ggml_sycl_pool_alloc {
         if (ptr)
             pool->free(ptr, actual_size);
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        if (ptr == nullptr && size > 0) {
+            throw ggml_sycl_oom(size * sizeof(T));
+        }
         return ptr;
     }
 
@@ -443,6 +454,9 @@ struct ggml_sycl_pool_alloc {
         GGML_ASSERT(pool != nullptr);
         GGML_ASSERT(ptr == nullptr);
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        if (ptr == nullptr && size > 0) {
+            throw ggml_sycl_oom(size * sizeof(T));
+        }
         return ptr;
     }
 
