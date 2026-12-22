@@ -162,6 +162,7 @@ int g_ggml_sycl_vram_check = 1;
 int g_ggml_sycl_enable_host_pinned_mem = 1;
 int g_ggml_sycl_host_pinned_mem_2g = 0;
 int g_ggml_sycl_upload_staging_slots = 4;
+static int g_ggml_sycl_async_copy = 0;
 int g_ggml_sycl_get_mem_api = MEMORY_API_TYPE_LEVEL_ZERO;
 int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
@@ -513,6 +514,7 @@ static void ggml_check_sycl() try {
 
         g_ggml_sycl_host_pinned_mem_2g =
             ggml_sycl_get_env("GGML_SYCL_HOST_PINNED_MEM_2G", 0) & g_ggml_sycl_enable_host_pinned_mem;
+        g_ggml_sycl_async_copy = ggml_sycl_get_env("GGML_SYCL_ASYNC_COPY", 0);
         g_ggml_sycl_upload_staging_slots = std::max(0, ggml_sycl_get_env("GGML_SYCL_UPLOAD_STAGING_SLOTS", 4));
 
         g_ggml_sycl_enable_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA", 0);
@@ -636,6 +638,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_FUSION: %d\n", g_ggml_sycl_enable_fusion);
         GGML_LOG_INFO("  GGML_SYCL_FUSE_CONV_WINDOW: %d\n", g_ggml_sycl_fuse_conv_window);
         GGML_LOG_INFO("  GGML_SYCL_UPLOAD_STAGING_SLOTS: %d\n", g_ggml_sycl_upload_staging_slots);
+        GGML_LOG_INFO("  GGML_SYCL_ASYNC_COPY: %d\n", g_ggml_sycl_async_copy);
 
 #if defined(__INTEL_LLVM_COMPILER)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_ESIMD: %d\n", g_ggml_sycl_enable_esimd);
@@ -6944,29 +6947,54 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
-                                               const ggml_tensor *src,
-                                               ggml_tensor *dst) try {
-    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
-    bool is_cpy_supported                = dst->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) &&
-                            ggml_backend_buffer_is_sycl(src->buffer);
-    GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-    GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
-    GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
-    GGML_SYCL_DEBUG(" is_cpy_supported=%d\n", is_cpy_supported);
-    if (is_cpy_supported) {
-        /*
-        DPCT1009:215: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-            dst->data, src->data, ggml_nbytes(dst))));
-        return true;
+static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                               const ggml_tensor * src, ggml_tensor * dst) try {
+    ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (!g_ggml_sycl_async_copy || !ggml_backend_is_sycl(backend_src) || !ggml_backend_is_sycl(backend_dst) ||
+        !ggml_backend_buffer_is_sycl(buf_src) || !ggml_backend_buffer_is_sycl(buf_dst)) {
+        return false;
     }
 
-    return false;
+    auto * ctx_src = (ggml_backend_sycl_context *) backend_src->context;
+    auto * ctx_dst = (ggml_backend_sycl_context *) backend_dst->context;
+    if (((ggml_backend_sycl_buffer_context *) buf_src->context)->device != ctx_src->device ||
+        ((ggml_backend_sycl_buffer_context *) buf_dst->context)->device != ctx_dst->device) {
+        return false;
+    }
+
+    const queue_ptr q_src = ctx_src->stream();
+    const queue_ptr q_dst = ctx_dst->stream();
+    const size_t    size  = ggml_nbytes(dst);
+    if (q_src == q_dst) {
+        q_dst->memcpy(dst->data, src->data, size);
+        return true;
+    }
+    // an event can only be waited for in its own context
+    if (size > ggml_sycl_copy_slot::size || q_src->get_context() != q_dst->get_context()) {
+        return false;
+    }
+
+    // each queue touches only the memory of its own device, so src and dst stay ordered with the graphs around the copy
+    ggml_sycl_copy_slot & slot = ctx_dst->copy_slots[ctx_dst->copy_slot_next];
+    ctx_dst->copy_slot_next = (ctx_dst->copy_slot_next + 1) % (int) std::size(ctx_dst->copy_slots);
+    if (slot.data != nullptr) {
+        slot.done.wait_and_throw();
+    } else {
+        slot.queue = q_dst;
+        slot.data  = sycl::malloc_host(slot.size, *q_dst);
+        if (slot.data == nullptr) {
+            return false;
+        }
+    }
+    sycl::event read = q_src->memcpy(slot.data, src->data, size);
+    // a host task holds the write back: with the Level Zero v2 adapter a copy on Arc A770 does not wait for an event of another device's queue
+    q_dst->submit([&](sycl::handler & cgh) {
+        cgh.depends_on(read);
+        cgh.host_task([] {});
+    });
+    slot.done = q_dst->memcpy(dst->data, slot.data, size);
+    return true;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -7622,6 +7650,14 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
     sycl::event* sycl_event = static_cast<sycl::event*>(event->context);
 
     if (ggml_backend_is_sycl(backend)) {
+        // a completed event needs no barrier, that includes one that was never recorded
+        if (g_ggml_sycl_async_copy) {
+            if (sycl_event->get_info<sycl::info::event::command_execution_status>() !=
+                sycl::info::event_command_status::complete) {
+                ((ggml_backend_sycl_context *) backend->context)->stream()->ext_oneapi_submit_barrier({ *sycl_event });
+            }
+            return;
+        }
         SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
     } else
         GGML_ABORT("fatal error");
@@ -7654,9 +7690,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .get_tensor_async        = */ ggml_backend_sycl_get_tensor_async,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL, // ggml_backend_sycl_cpy_tensor_async,
-                                           // // TODO: update for the new
-                                           // interface
+    /* .cpy_tensor_async        = */ ggml_backend_sycl_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_sycl_synchronize,
     /* .graph_plan_create       = */ NULL,
     /* .graph_plan_free         = */ NULL,

@@ -531,6 +531,22 @@ struct sdpa_partition {
 };
 #endif
 
+// pinned host block of one queued device-to-device copy
+struct ggml_sycl_copy_slot {
+    static constexpr size_t size = 32*1024*1024;
+
+    void *      data  = nullptr;
+    queue_ptr   queue = nullptr;
+    sycl::event done; // the write to the destination device
+
+    ~ggml_sycl_copy_slot() {
+        if (data != nullptr) {
+            done.wait();
+            sycl::free(data, *queue);
+        }
+    }
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -602,6 +618,10 @@ struct ggml_backend_sycl_context {
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
 #endif
+
+    // ring of host blocks for the copies into this backend, a block is waited for only when it is reused
+    ggml_sycl_copy_slot copy_slots[16];
+    int                 copy_slot_next = 0;
 
     // pool
     std::unique_ptr<ggml_sycl_pool> pools[GGML_SYCL_MAX_DEVICES];
