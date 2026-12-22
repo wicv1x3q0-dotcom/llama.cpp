@@ -4362,6 +4362,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_compact, "fa_sparse_compact", fa_sparse_compact_len, fa_sparse_compact_data, "main", 2, sizeof(vk_op_flash_attn_sparse_compact_push_constants), {1, 1, 1}, {compact_max}, 1, true);
         }
     }
+#if defined(VK_KHR_cooperative_matrix)
+    {
+        const char * mla_sparse = getenv("GGML_VK_MLA_SPARSE");
+        const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
+        // two shared 64 x 72 f16 tiles
+        if (mla_sparse && atoi(mla_sparse) != 0 && device->coopmat_support && device->coopmat_acc_f32_support && device->subgroup_require_full_support &&
+            64 % tm == 0 && 64 % tn == 0 && 64 % tk == 0 && device->properties.limits.maxComputeSharedMemorySize >= 2 * 64 * 72 * sizeof(ggml_fp16_t)) {
+            const uint32_t sg = device->architecture == INTEL_XE1 ? 8 : device->subgroup_size;
+            const uint32_t wg = std::max(128u, sg * 4);
+            const char *   data[4] = { fa_mla_sparse_p1_cm1_data, fa_mla_sparse_p2_cm1_data, fa_mla_sparse_p3_cm1_data, fa_mla_sparse_p4_cm1_data };
+            const size_t   len[4]  = { fa_mla_sparse_p1_cm1_len,  fa_mla_sparse_p2_cm1_len,  fa_mla_sparse_p3_cm1_len,  fa_mla_sparse_p4_cm1_len };
+            const uint32_t n_buf[4] = { 4, 4, 4, 2 };
+            device->fa_mla_sparse_wg = wg;
+            for (uint32_t i = 0; i < 4; i++) {
+                const bool cm = i == 0 || i == 2;
+                ggml_vk_create_pipeline2(device, device->pipeline_fa_mla_sparse[i], "fa_mla_sparse_p" + std::to_string(i + 1), len[i], data[i], "main", n_buf[i],
+                    sizeof(vk_op_flash_attn_mla_sparse_push_constants), {1, 1, 1}, {wg, sg, tm, tn, tk, 64}, 1, false, cm, cm ? sg : 0);
+            }
+        }
+    }
+#endif
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
@@ -11267,6 +11288,107 @@ static vk_fa_fp8_sel ggml_vk_fa_fp8_select(ggml_backend_vk_context * ctx, const 
     return sel;
 }
 
+// Sparse mask hint, 64 query heads on one f16 KV head: see flash_attn_mla_sparse.comp. Returns false if the op does not fit.
+bool ggml_vk_flash_attn_mla_sparse(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const uint32_t H    = 64;
+    const uint32_t HSK  = k->ne[0];
+    const uint32_t HSV  = v->ne[0];
+    const uint32_t KV   = k->ne[1];
+    const uint32_t N    = q->ne[1];
+    const int32_t  n_kv = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+
+    auto & pipelines = ctx->device->pipeline_fa_mla_sparse;
+    auto aligned = [&](const ggml_tensor * t, size_t n) {
+        return (t->nb[1] | t->nb[2] | ggml_vk_tensor_buffer_offset(ctx, t)) % n == 0;
+    };
+
+    // no sinks, row lists, bias or softcap
+    if (!pipelines[0] || n_kv <= 0 || (int64_t) KV < std::max<int64_t>(4096, 2 * (int64_t) n_kv) ||
+        dst->src[4] || dst->src[5] || dst->src[6] || ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f ||
+        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || HSK % 64 != 0 || HSV % 64 != 0 ||
+        q->ne[2] != H || q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || v->ne[2] != 1 || v->ne[3] != 1 ||
+        mask->ne[0] != KV || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        !ggml_is_contiguous(dst) || !aligned(q, 16) || !aligned(k, 8) || !aligned(v, 8)) {
+        return false;
+    }
+
+    // Split the keys of small batches so that phase 3 fills the GPU.
+    const uint32_t n_kv_pad = CEIL_DIV((uint32_t) n_kv, 64) * 64;
+    const uint32_t n_cols   = HSV / 64;
+    const uint32_t ks       = std::max(1u, std::min(n_kv_pad / 256, 2 * std::max(32u, ctx->device->shader_core_count) / (n_cols * N)));
+
+    // Run the tokens in chunks of at most 64 MiB of scratch.
+    const uint64_t s_token = (uint64_t) H * n_kv_pad * sizeof(float);
+    const uint64_t p_token = (uint64_t) H * n_kv_pad * sizeof(ggml_fp16_t);
+    const uint64_t o_token = ks > 1 ? (uint64_t) ks * H * HSV * sizeof(float) : 0;
+    const uint32_t chunk   = (uint32_t) std::max<uint64_t>(1, std::min<uint64_t>(N, (64ull << 20) / (s_token + p_token + o_token)));
+    const uint32_t n_chunk = CEIL_DIV(N, chunk);
+
+    const uint64_t scratch_size = chunk * (s_token + p_token + o_token);
+    const uint64_t list_size    = (uint64_t) N * n_kv * sizeof(int32_t);
+
+    vk_pipeline compact = ctx->device->fa_sparse_compact_use_subgroups
+        ? ctx->device->pipeline_fa_sparse_compact_subgroup
+        : ctx->device->pipeline_fa_sparse_compact;
+    ggml_pipeline_request_descriptor_sets(ctx, compact, 1);
+    for (int i = 0; i < (ks > 1 ? 4 : 3); i++) {
+        ggml_pipeline_request_descriptor_sets(ctx, pipelines[i], n_chunk);
+    }
+
+    if (ctx->prealloc_size_x < scratch_size || ctx->prealloc_size_y < list_size) {
+        ctx->prealloc_size_x = std::max<size_t>(ctx->prealloc_size_x, scratch_size);
+        ctx->prealloc_size_y = std::max<size_t>(ctx->prealloc_size_y, list_size);
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->prealloc_x_need_sync || ctx->prealloc_y_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    // the list overwrites a matmul input converted into prealloc_y
+    ctx->prealloc_y_last_pipeline_used = nullptr;
+    ctx->prealloc_y_last_tensor_used = nullptr;
+
+    vk_subbuffer q_buf    = ggml_vk_tensor_subbuffer(ctx, q);
+    vk_subbuffer k_buf    = ggml_vk_tensor_subbuffer(ctx, k);
+    vk_subbuffer v_buf    = ggml_vk_tensor_subbuffer(ctx, v);
+    vk_subbuffer mask_buf = ggml_vk_tensor_subbuffer(ctx, mask);
+    vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
+    vk_subbuffer scratch  = ggml_vk_subbuffer(ctx, ctx->prealloc_x, 0);
+    vk_subbuffer list     = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+
+    const uint32_t m_row = mask->nb[1] / sizeof(ggml_fp16_t);
+    const vk_op_flash_attn_sparse_compact_push_constants compact_pc = { KV, N, 1, m_row, 0, 0, (uint32_t) n_kv };
+    ggml_vk_dispatch_pipeline(ctx, subctx, compact, { mask_buf, list }, compact_pc, { N, 1, 1 });
+
+    for (uint32_t t0 = 0; t0 < N; t0 += chunk) {
+        const uint32_t n = std::min(chunk, N - t0);
+        const vk_op_flash_attn_mla_sparse_push_constants pc = {
+            n, t0, (uint32_t) n_kv, n_kv_pad, HSK, HSV,
+            (uint32_t) (q->nb[1] / sizeof(float)), (uint32_t) (q->nb[2] / sizeof(float)),
+            (uint32_t) (k->nb[1] / sizeof(ggml_fp16_t)), (uint32_t) (v->nb[1] / sizeof(ggml_fp16_t)), m_row,
+            ks, 0, (uint32_t) (chunk * s_token / sizeof(float)), (uint32_t) (chunk * (s_token + p_token) / sizeof(float)),
+            ggml_get_op_params_f32(dst, 0),
+        };
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipelines[0], { q_buf, k_buf, list, scratch }, pc, { n_kv_pad / 64, n, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipelines[1], { list, mask_buf, scratch, scratch }, pc, { H, n, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipelines[2], { scratch, v_buf, list, ks > 1 ? scratch : dst_buf }, pc, { n_cols * ks, n, 1 });
+        if (ks > 1) {
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipelines[3], { scratch, dst_buf }, pc, { CEIL_DIV(n * H * HSV, ctx->device->fa_mla_sparse_wg), 1, 1 });
+        }
+    }
+    ctx->prealloc_x_need_sync = true;
+    ctx->prealloc_y_need_sync = true;
+    return true;
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -16889,7 +17011,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_FLASH_ATTN_EXT:
-        ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);
+        if (!ggml_vk_flash_attn_mla_sparse(ctx, compute_ctx, node)) {
+            ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);
+        }
 
         break;
 
