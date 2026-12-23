@@ -1189,7 +1189,8 @@ void llama_context::sched_reserve() {
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                // n_tokens must still be a multiple of n_seqs, the full memory has a stream per sequence without a unified KV cache
+                gf = graph_reserve(((n_tokens + n_seqs - 1)/n_seqs)*n_seqs, 1, n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());

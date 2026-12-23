@@ -2255,6 +2255,41 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// the prompt graph of these archs is reserved with one sequence, also when the KV cache has a stream per sequence
+static int test_reserve_streams(const std::string & arch_filter, const size_t seed, const float stdev) {
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+
+    int n_failed = 0;
+    for (const llm_arch arch : { LLM_ARCH_KIMI_LINEAR, LLM_ARCH_MINIMAX_01 }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+
+        std::vector<float> logits[2];
+        for (const bool multi : { false, true }) {
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_seq_max  = multi ? 3 : 1; // 3 does not divide n_ubatch
+            ctx_params.n_ctx      = 256*ctx_params.n_seq_max;
+            ctx_params.n_ubatch   = 128;
+            ctx_params.kv_unified = false;
+
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            logits[multi] = get_logits(model.get(), lctx.get(), tokens);
+        }
+
+        const double nmse_val = nmse(logits[0], logits[1]);
+        const bool ok = nmse_val <= 1e-4;
+        LOG("%s: 3 streams vs. 1: nmse = %.2e, %s\n", llama_arch_name(arch), nmse_val, ok ? "OK" : "FAIL");
+        n_failed += !ok;
+    }
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2394,7 +2429,10 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && target_backend == nullptr) {
+            ret = test_reserve_streams(arch_filter, seed, stdev);
+        }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
         }
